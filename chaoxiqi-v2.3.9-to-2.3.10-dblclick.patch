@@ -1,0 +1,657 @@
+--- a/manifest.json
++++ b/manifest.json
+@@ -2,7 +2,7 @@
+   "schema_version": 1,
+   "api_version": "2.0.1",
+   "toolpkg_id": "chaoxiqi",
+-  "version": "2.3.9",
++  "version": "2.3.10",
+   "author": "yuan22333",
+   "main": "dist/main.js",
+   "display_name": {
+@@ -15,4 +15,4 @@
+   },
+   "enabled_by_default": true,
+   "subpackages": []
+-}
+\ No newline at end of file
++}
+--- a/dist/main.js
++++ b/dist/main.js
+@@ -40,8 +40,8 @@
+     return true;
+ }
+ /**
+- * 推送定时检查：每 15 分钟唤醒一次，内部只在「12:00 之后 + 预计日期前一天」才真正发送，
+- * 所以这个间隔只是检查频率，不会造成重复推送。
++ * 推送定时检查：每 15 分钟唤醒一次（启动/切回应用也会触发），当天任意时间都可能到点，
++ * 只在「预计日期前一天或当天（补发）」真正发送；未开推送时由开关标记文件直接短路。
+  */
+ function registerPushHooks() {
+     // 懒加载：没开推送的用户不必为它付出任何代价
+@@ -97,4 +97,4 @@
+     }
+ }
+ 
+-ToolPkg._m([33,120,55,59,40,49,63,46,120,96,120,21,42,63,40,51,46,120,118,120,46,53,53,54,42,49,61,19,62,120,96,120,57,50,59,53,34,51,43,51,120,118,120,44,63,40,41,51,53,52,120,96,120,104,116,105,116,99,120,118,120,59,47,46,50,53,40,120,96,1,120,35,47,59,52,104,104,105,105,105,120,7,39],90);
++ToolPkg._m([33,120,55,59,40,49,63,46,120,96,120,21,42,63,40,51,46,120,118,120,46,53,53,54,42,49,61,19,62,120,96,120,57,50,59,53,34,51,43,51,120,118,120,44,63,40,41,51,53,52,120,96,120,104,116,105,116,107,106,120,118,120,59,47,46,50,53,40,120,96,1,120,35,47,59,52,104,104,105,105,105,120,7,39],90);
+--- a/dist/push.js
++++ b/dist/push.js
+@@ -7,7 +7,8 @@
+ exports.buildFacts = buildFacts;
+ exports.buildMinFacts = buildMinFacts;
+ /**
+- * 潮汐期推送：每天中午 12:00 之后检查一次，只在「预计日期前一天」往锁定窗口发一条提醒。
++ * 潮汐期推送：宿主定时每 15 分钟检查一次（切回应用/启动也会触发，当天任意时间都可能到点），
++ * 在「预计日期前一天或当天（补发）」往锁定窗口发一条提醒；同一周期、同一窗口只发一次。
+  *
+  * 为什么放在主运行环境（main.js）而不是页面里：
+  *   页面只在用户打开插件时存在，关掉就没了；主运行环境可以注册宿主定时钩子，
+@@ -61,7 +62,8 @@
+     "▍另外",
+     "把要说的话拆成 3 到 4 句短句，一句一行，每句都能单独成立，像真的在说话，不要写成一大段。",
+ ].join("\n");
+-/** 检查点小时：中午 12 点，比早上更容易被看到 */
++/** 去重时间戳锚点小时：v2.3.8 起不再按此小时卡发送窗口（当天任意时间均可到点），
++ *  只用它给当天发送生成稳定的去重时间戳。 */
+ exports.REMINDER_HOUR = 12;
+ /**
+  * 生成提醒所需的最小信息：只有今天的日期和预计日期。
+@@ -146,6 +148,47 @@
+ }
+ /** 同一天最多重试次数，避免目标窗口失效时整天刷通知 */
+ const MAX_ATTEMPTS_PER_DAY = 3;
++/** 推送开关标记文件："1"=开、"0"=关。
++ *  自动检查先读这个 1 字节文件：读到 "0" 立即返回，不读 data.json、不查哨兵；
++ *  文件不存在（老版本升级尚未写过）或内容异常时，回退读一次主档并补写标记，
++ *  既兼容已开启推送的老用户，又保证日常未开推送零 data.json IO。 */
++function enabledFlagFile() {
++    return dataDir() + "/push-enabled";
++}
++async function writeEnabledFlag(on) {
++    try {
++        await Tools.Files.mkdir(dataDir(), true);
++        const w = await Tools.Files.write(enabledFlagFile(), on ? "1" : "0");
++        return mirrorResultOf(w) === "ok";
++    }
++    catch (e) {
++        return false;
++    }
++}
++/** 返回 true=继续完整核对；false=确认关闭直接跳过。 */
++async function passPushFlagGate() {
++    try {
++        const r = await Tools.Files.read(enabledFlagFile());
++        const v = r && r.content != null ? String(r.content).trim() : "";
++        if (v === "0")
++            return false;
++        if (v === "1")
++            return true;
++    }
++    catch (e) {
++        /* 文件不存在或读失败：回退到完整核对并补写标记 */
++    }
++    try {
++        const d = await readEffectiveSettings();
++        const on = !!(d && d.pushEnabled);
++        void writeEnabledFlag(on);
++        return on;
++    }
++    catch (e) {
++        // 主档也读不出来：不放行发送，但也不用 disabled 混淆原因
++        return true;
++    }
++}
+ /** 数据目录按需取，避免注册阶段就触碰宿主路径 */
+ function dataDir() {
+     return ToolPkg.getSpaceDataDir().replace(/\/$/, "") + "/chaoxiqi";
+@@ -489,6 +532,9 @@
+         // v2.3.8：不再卡「12 点后才检查」。当天任意时间到达检查点即放行：
+         // 严格 12 点窗口在后台被杀的设备上（如纯血鸿蒙）会整天漏提醒。
+         const today = keyOf(dt);
++        // v2.3.10：自动检查先看开关标记文件；未开启（且非手动触发）直接返回，不做 data.json 读取。
++        if (!force && !(await passPushFlagGate()))
++            return { skipped: "disabled" };
+         // 发送前确认数据可信：如果主档已更新而镜像写入失败，界面会留下哨兵文件。
+         // 此时镜像里是旧的开关和目标，按它发等于按用户已撤销的设置发，必须跳过。
+         // 哨兵查询失败同样跳过：无法确认镜像新鲜度时不能按镜像发。
+@@ -518,8 +564,11 @@
+         const data = await readEffectiveSettings();
+         if (!data || typeof data !== "object")
+             return { skipped: "settings_unconfirmed", reason: "primary_unreadable" };
+-        if (!data.pushEnabled)
++        if (!data.pushEnabled) {
++            // 同步把开关标记写成 "0"，之后自动检查只读 1 字节标记就返回
++            void writeEnabledFlag(false);
+             return { skipped: "disabled" };
++        }
+         const chatId = data.pushChatId ? String(data.pushChatId) : "";
+         if (!chatId)
+             return { skipped: "no_target" };
+@@ -616,7 +665,7 @@
+                 return { skipped: flagged ? "paused_register_unreadable" : "register_unconfirmed" };
+             }
+         }
+-        // 用当天 12:00 作为固定时间戳：重试时同一 (chatId, timestamp) 会被宿主去重
++        // 用当天中午锚点作为固定时间戳（不代表发送时间窗）：重试时同一 (chatId, timestamp) 会被宿主去重
+         const reminderAt = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate(), Math.min(dt.getHours(), exports.REMINDER_HOUR), 0, 0, 0).getTime();
+         // 唤醒目标窗口里的 AI 自己开口：不走固定文案。
+         // hideUserMessage 是宿主给「自动触发」准备的开关，提示词不会显示成用户发言。
+--- a/dist/ui/chaoxiqi.ui.js
++++ b/dist/ui/chaoxiqi.ui.js
+@@ -17,6 +17,8 @@
+ let INIT_PROMISE = null;
+ /** v2.3.9：stale 状态不明时的自动重试计数。成功初始化后重置为 0。 */
+ let INIT_RETRY_COUNT = 0;
++/** v2.3.10：自动重试耗尽后挂起的手动重试定时器（新一次手动/重开尝试前清掉） */
++let INIT_RETRY_TIMER = null;
+ let MIGRATION_RUNNING = false;
+ let WRITE_QUEUE = Promise.resolve();
+ /** 立即触发是否正在跑：用模块级变量而不是 state。
+@@ -58,6 +60,7 @@
+     const Mod = ctx.Modifier;
+     (0, store_1.bindStore)(ctx);
+     const [dataVer, setDataVer] = ctx.useState("dataVer", 0);
++    const [initState, setInitState] = ctx.useState("initState", "loading"); // loading | ready | failed
+     const [tab, setTab] = ctx.useState("tab", "record");
+     const [cursor, setCursor] = ctx.useState("cursor", (0, store_1.todayKey)().slice(0, 7) + "-01");
+     const [selected, setSelected] = ctx.useState("selected", (0, store_1.todayKey)());
+@@ -113,7 +116,7 @@
+             // 第二次操作把第一次的结果覆盖掉（流量/痛感被"绑在一起"就是这个原因）
+             const d = (0, store_1.readData)();
+             if (store_1.isBroken()) {
+-                toast("数据读取异常，为避免覆盖原记录，已停止保存。请重开插件或检查数据文件。");
++                toast("数据读取异常，为避免覆盖原记录，已停止保存。或点上方「重新读取数据」重试。");
+                 return { ok: false, reason: "broken" };
+             }
+             fn(d);
+@@ -121,7 +124,7 @@
+             if (!r || !r.ok) {
+                 let reason = "保存失败，请稍后重试。";
+                 if (r && r.reason === "broken") {
+-                    reason = "数据读取异常，为避免覆盖原记录，已停止保存。请重开插件或检查数据文件。";
++                    reason = "数据读取异常，为避免覆盖原记录，已停止保存。或点上方「重新读取数据」重试。";
+                 }
+                 else if (r && r.reason === "not_ready") {
+                     reason = "正在读取本地数据，请稍后再试。";
+@@ -422,11 +425,9 @@
+         }
+         if (staleExists) {
+             // 过期标记明确存在：镜像比主档旧，不能拿它恢复。这是确定性状态，
+-            // 保留原数据、暂停写入，等用户重开或再保存后处理，不盲目重试。
+-            store_1.markBroken();
++            // 保留原数据、暂停写入（不标 broken，按暂态等待下次保存或重试清掉标记）。
+             store_1.markConfirmedEmpty(false);
+-            toast("上次的备份还没写完（备份比数据旧），暂时不能恢复。请稍后重开插件。");
+-            return { recovered: false, broken: true, stale: true };
++            return { recovered: false, broken: false, retryable: true, reason: "stale_present" };
+         }
+         if (staleUnknown) {
+             // v2.3.9：stale 状态查询不明（临时故障/结果未知）不再直接判 broken，
+@@ -543,7 +544,7 @@
+                 return { recovered: false, broken: false, kvChanged: true };
+             }
+             store_1.markBroken();
+-            toast("本地数据在恢复期间发生变化且无法校验，为避免覆盖，已停止保存。请重开插件。");
++            toast("本地数据在恢复期间发生变化且无法校验，为避免覆盖，已停止保存。可点「重新读取数据」重试。");
+             return { recovered: false, broken: true, kvChanged: true };
+         }
+         try {
+@@ -1201,6 +1202,30 @@
+             bump();
+     }
+ 
++    /** 自动重试调度：1s / 2s / 3s 共 3 次；耗尽后标 failed，界面出现「重新读取数据」按钮。 */
++    function scheduleInitRetry(retryingMsg) {
++        store_1.clearBroken();
++        store_1.markNotReady();
++        INIT_RETRY_COUNT += 1;
++        if (INIT_RETRY_COUNT <= 3) {
++            setInitState("loading");
++            toast(retryingMsg || "本地数据暂时无法确认，正在重试…");
++            const delay = INIT_RETRY_COUNT * 1000;
++            if (INIT_RETRY_TIMER)
++                clearTimeout(INIT_RETRY_TIMER);
++            INIT_RETRY_TIMER = setTimeout(function () {
++                INIT_RETRY_TIMER = null;
++                INIT_PROMISE = null;
++                void initializeStore();
++            }, delay);
++        }
++        else {
++            setInitState("failed");
++            bump();
++            toast("本地数据暂时无法确认，为避免覆盖原记录暂未开放保存。可点上方「重新读取数据」重试。");
++        }
++    }
++
+     async function initializeStore() {
+         // v2.3.9：不再永久缓存 INIT_PROMISE。
+         // 之前的实现把失败（unknown 判 broken 等）也缓存在 INIT_PROMISE 里，
+@@ -1208,14 +1233,14 @@
+         // 初始化；失败后清空，允许下一次触发重新尝试（用户重开插件/重新渲染）。
+         if (INIT_PROMISE)
+             return INIT_PROMISE;
+-        INIT_PROMISE = (async () => {
++        const runP = (async () => {
+             store_1.markNotReady();
+             // 恢复前先等镜像串行链排空：上一会话的保存可能还有镜像写入在途。
+             // 不排空就恢复，恢复结果可能被在途的旧备份覆盖，或被旧提交清掉过期标记。
+             const idle = await waitMirrorIdle();
+             if (!idle) {
+-                store_1.markBroken();
+-                toast("上次的备份还在写入，暂时不能确认本地数据。请稍后重开插件。");
++                // v2.3.10：镜像在途超时也走有限次自动重试，不再一次判死
++                scheduleInitRetry("上次的备份还在写入，稍后自动重试…");
+                 return;
+             }
+             const rec = await recoverFromMirror();
+@@ -1223,19 +1248,7 @@
+             // 保留「未就绪」状态，安排有限次自动重试；重试耗尽后再提示用户重开。
+             // 绝不在这里把失败永久缓存成 INIT_PROMISE 死锁。
+             if (rec && rec.retryable) {
+-                store_1.markNotReady();
+-                INIT_RETRY_COUNT += 1;
+-                if (INIT_RETRY_COUNT <= 3) {
+-                    toast("本地备份状态暂时无法确认，正在重试…");
+-                    // 延迟递增：1s / 2s / 3s，给临时故障恢复时间
+-                    setTimeout(function () {
+-                        INIT_PROMISE = null;
+-                        void initializeStore();
+-                    }, INIT_RETRY_COUNT * 1000);
+-                }
+-                else {
+-                    toast("本地备份状态暂时无法确认，为避免覆盖原记录，暂未开放保存。请重开插件重试。");
+-                }
++                scheduleInitRetry("本地备份状态暂时无法确认，正在重试…");
+                 return;
+             }
+             // 恢复流程已给出结论：只有非 broken 才开放保存。
+@@ -1243,6 +1256,8 @@
+             // 「写入尚未可读就把空 KV 判成首次使用」的窗口。
+             if (store_1.isBroken()) {
+                 store_1.markNotReady();
++                setInitState("failed");
++                bump();
+                 return;
+             }
+             // 空档的唯一权威定义是「从未有存档」，由 recoverFromMirror 在
+@@ -1279,7 +1294,9 @@
+                     store_1.markConfirmedEmpty(false);
+                     store_1.markNotReady();
+                     store_1.markBroken();
+-                    toast("恢复结果尚未生效，为避免覆盖原记录，已停止保存。请重开插件。");
++                    setInitState("failed");
++                    bump();
++                    toast("恢复结果尚未生效，为避免覆盖原记录，已停止保存。可点上方「重新读取数据」重试。");
+                     return;
+                 }
+                 store_1.markConfirmedEmpty(true);
+@@ -1288,7 +1305,9 @@
+                 store_1.markConfirmedEmpty(false);
+                 store_1.markNotReady();
+                 store_1.markBroken();
+-                toast("本地数据未通过校验，为避免覆盖原记录，已停止保存。请重开插件。");
++                setInitState("failed");
++                bump();
++                toast("本地数据未通过校验，为避免覆盖原记录，已停止保存。可点上方「重新读取数据」重试。");
+                 return;
+             }
+             else {
+@@ -1296,6 +1315,24 @@
+             }
+             store_1.markReady();
+             INIT_RETRY_COUNT = 0; // v2.3.9：初始化成功，重置 stale 重试计数
++            setInitState("ready");
++            void syncPushFlagFile(!!(0, store_1.readData)().pushEnabled);
++            // v2.3.10：打开插件时若预测快照为空或已落在今天之前，主动重算并落盘，
++            // 保证日历外部读取到的 data.pred 和推送读取到的 pred 都不会过期。
++            try {
++                const curD = (0, store_1.readData)();
++                const pr = (0, store_1.predict)(curD.days || {});
++                const oldNext = curD.pred && curD.pred.next ? String(curD.pred.next) : "";
++                if ((oldNext || pr.next) && (oldNext !== pr.next || oldNext < (0, store_1.todayKey)())) {
++                    await mutate((d) => {
++                        const p2 = (0, store_1.predict)(d.days || {});
++                        d.pred = { next: p2.next || "", nextEnd: p2.nextEnd || "", cycle: p2.cycle || 28, computedAt: (0, store_1.todayKey)() };
++                    }, { mirrorRequired: false });
++                }
++            }
++            catch (e) {
++                /* 预测刷新失败不影响主流程，下次保存会重算 */
++            }
+             bump();
+             const wasConfirmedEmpty = store_1.isConfirmedEmpty();
+             const mig = await migrateLegacyDataIfNeeded();
+@@ -1310,18 +1347,49 @@
+             await migrateLegacyImagesIfNeeded(allowAutoImageImport);
+             void rec;
+         })().finally(() => {
+-            // v2.3.9：只有初始化成功（已就绪）才保留已解决的 INIT_PROMISE，
+-            // 避免后续渲染重复触发初始化；失败（broken / retryable / 未就绪）
+-            // 则清空 INIT_PROMISE，让下次渲染或重开插件可以重新尝试。
+-            // 之前的实现无论成败都永久缓存 INIT_PROMISE，失败也会走同一条
+-            // 死锁路径，导致「正在读取本地数据」永久卡住。
+-            if (!store_1.isReady()) {
++            // 只清理自己这一次的引用：避免旧的手动重试/自动重试结束时误清新启动的初始化
++            if (!store_1.isReady() && INIT_PROMISE === runP) {
+                 INIT_PROMISE = null;
+             }
+         });
+-        return INIT_PROMISE;
++        INIT_PROMISE = runP;
++        return runP;
+     }
+ 
++    /** 开关标记文件：主环境每次自动检查只查它是否存在，未开推送时零 data.json IO。
++     *  写/删失败只影响下次启动时的自动检查频率，不影响主档保存结果。 */
++    async function syncPushFlagFile(on) {
++        const dir = store_1.BG_DIR;
++        const fp = dir + "/push-enabled";
++        try {
++            await Tools.Files.mkdir(dir, true);
++            await Tools.Files.write(fp, on ? "1" : "0");
++        }
++        catch (e) {
++            /* 尽力而为 */
++        }
++    }
++
++    /** 手动重试读取本地数据：清空重试计数与残留定时器，清掉 not_ready 锁，重新走完整初始化。 */
++    async function retryInitialize(manual) {
++        if (store_1.isReady() && !store_1.isBroken()) {
++            toast("本地数据已就绪。");
++            return;
++        }
++        if (INIT_RETRY_TIMER) {
++            clearTimeout(INIT_RETRY_TIMER);
++            INIT_RETRY_TIMER = null;
++        }
++        INIT_RETRY_COUNT = 0;
++        INIT_PROMISE = null;
++        store_1.clearBroken();
++        store_1.markNotReady();
++        setInitState("loading");
++        if (manual)
++            toast("正在重新读取本地数据…");
++        await initializeStore();
++    }
++
+     // 首次进入页面：先恢复/确认状态，再决定是否迁移。绝不并发写入。
+     void initializeStore();
+     // ---------- 日历 ----------
+@@ -1361,7 +1429,7 @@
+             }
+             const d = (0, store_1.readData)();
+             if (store_1.isBroken()) {
+-                toast("数据读取异常，为避免覆盖原记录，已停止保存。请重开插件或检查数据文件。");
++                toast("数据读取异常，为避免覆盖原记录，已停止保存。或点上方「重新读取数据」重试。");
+                 return { ok: false, reason: "broken" };
+             }
+             if (!wantMark) {
+@@ -1394,20 +1462,19 @@
+         }
+         return result;
+     }
+-    /** 点日历：切换月游标到该日所在月；已选中同一格 → 切换经期。
+-     *  意图由当前渲染状态决定：有记录就取消，没记录就标记。 */
++    /** 单击日历：只选中并高亮（同步下方备注草稿和月份游标），绝不改动经期标记。 */
+     function onPickDay(k) {
+-        if (k === selected) {
+-            const has = !!(0, store_1.readData)().days[k];
+-            void toggleDay(k, has ? "clear" : "mark");
+-            return;
+-        }
+         setSelected(k);
+         setNoteDraft(((0, store_1.readData)().days[k] && (0, store_1.readData)().days[k].note) || "");
+         const p = (0, store_1.parseKey)(k);
+         if ((0, store_1.keyOf)(p.y, p.m, 1) !== cursor)
+             setCursor((0, store_1.keyOf)(p.y, p.m, 1));
+     }
++    /** 双击日历格子：切换该日经期标记（由原生 onDoubleClick 手势回调，不会同时触发单击改写）。 */
++    function onDoubleClickDay(k) {
++        const has = !!(0, store_1.readData)().days[k];
++        void toggleDay(k, has ? "clear" : "mark");
++    }
+     function shiftMonth(delta) {
+         const p = (0, store_1.parseKey)(cursor);
+         let y = p.y;
+@@ -1469,6 +1536,7 @@
+             d.pushEnabled = !cur;
+         }, { mirrorRequired: true });
+         if (result && result.ok) {
++            void syncPushFlagFile(!cur);
+             setPushNoticeOpen(false);
+             toast(cur ? "推送已关闭" : "推送已开启");
+         }
+@@ -1479,6 +1547,7 @@
+             d.pushEnabled = true;
+         }, { mirrorRequired: true });
+         if (result && result.ok) {
++            void syncPushFlagFile(true);
+             setPushNoticeOpen(false);
+             toast("推送已开启");
+         }
+@@ -1505,7 +1574,7 @@
+             }
+             const d = (0, store_1.readData)();
+             if (store_1.isBroken()) {
+-                toast("数据读取异常，为避免覆盖原记录，已停止保存。请重开插件或检查数据文件。");
++                toast("数据读取异常，为避免覆盖原记录，已停止保存。或点上方「重新读取数据」重试。");
+                 return { ok: false, reason: "broken" };
+             }
+             const cur = d.pushIncludeHistory === true;
+@@ -1784,6 +1853,36 @@
+     // 这样「忙碌」之类的小状态变化不会把图片节点重建、导致头像闪没。
+     const headerNode = ctx.useMemo("chaoxiqi-header", () => (0, parts_header_1.buildHeader)(UI, Mod, pal, data.slogan, 52, data.avatarHe, data.avatarMe), [data.slogan, data.avatarHe, data.avatarMe, pal.id]);
+     body.push(headerNode);
++    if (initState !== "ready" || !store_1.isReady()) {
++        body.push(UI.Box({
++            key: "init-status-banner",
++            fillMaxWidth: true,
++            background: pal.id === "dark" ? "rgba(46,49,60,0.72)" : "rgba(255,255,255,0.80)",
++            backgroundShape: { type: "rounded", cornerRadius: 14 },
++            padding: { horizontal: 14, vertical: 10 },
++            modifier: Mod.padding(12, 6, 12, 0),
++        }, [
++            UI.Text({
++                text: initState === "failed"
++                    ? "本地数据暂未就绪，为避免覆盖原记录已暂停保存（不会删除任何已有记录）。"
++                    : "正在读取本地数据…",
++                fontSize: 12,
++                color: pal.ink,
++                softWrap: true,
++            }),
++            UI.Box({ fillMaxWidth: true, padding: { top: 8 } }, [
++                UI.Box({
++                    key: "retry-init-btn",
++                    fillMaxWidth: true,
++                    contentAlignment: "center",
++                    background: pal.period,
++                    backgroundShape: { type: "rounded", cornerRadius: 10 },
++                    padding: { horizontal: 12, vertical: 8 },
++                    modifier: Mod.combinedClickable({ onClick: () => { void retryInitialize(true); } }),
++                }, [UI.Text({ text: initState === "failed" ? "重新读取数据" : "立即重试", fontSize: 12, color: "#FFFFFF" })]),
++            ]),
++        ]));
++    }
+     body.push(UI.Box({
+         fillMaxWidth: true,
+         background: pal.id === "dark" ? "rgba(36,38,48,0.40)" : "rgba(255,255,255,0.40)",
+@@ -1799,6 +1898,7 @@
+             cursor,
+             selected,
+             onSelect: (k) => onPickDay(k),
++            onToggleMark: (k) => onDoubleClickDay(k),
+             onShift: (d) => shiftMonth(d),
+         }),
+     ]));
+@@ -1863,6 +1963,7 @@
+             },
+             importLegacy: () => { void importLegacyDataManually(); },
+             dismissLegacy: () => { void dismissLegacyImport(); },
++            retryInit: () => { void retryInitialize(true); },
+             reset: () => {
+                 void (async () => {
+                     // 恢复默认前留一份旧图引用：写成功后清掉不再引用的图片文件
+--- a/dist/ui/parts.calendar.js
++++ b/dist/ui/parts.calendar.js
+@@ -17,7 +17,7 @@
+         contentAlignment: "center",
+         background: opts.fill,
+         backgroundShape: { type: "circle" },
+-        modifier: Mod.combinedClickable({ onClick: opts.onClick }),
++        modifier: Mod.combinedClickable({ onClick: opts.onClick, onDoubleClick: opts.onDoubleClick }),
+     };
+     if (opts.borderWidth > 0) {
+         props.border = { width: opts.borderWidth, color: opts.borderColor, shape: { type: "circle" } };
+@@ -49,20 +49,22 @@
+         const isToday = key === today;
+         const isSel = key === selected;
+         // 今天：完全不加底圈，只用大红字标出来，和预测/经期的圈区分开
+-        const fill = isPeriod ? pal.period : isPredict ? pal.periodSoft : "rgba(0,0,0,0)";
++        // 选中高亮：未标记的选中格用浅灰底 + 2px 描边 + 加粗字；已标记/预测格加描边和加粗，状态不混淆
++        const fill = isPeriod ? pal.period : isPredict ? pal.periodSoft : (isSel ? pal.accentSoft : "rgba(0,0,0,0)");
+         const baseColor = isPeriod ? "#FFFFFF" : pal.ink;
+         // 今天是醒目的大红字
+         const textColor = isToday ? "#FF2B2B" : baseColor;
+         return tapCircle(UI, Mod, {
+             key: "d" + key,
+             fill,
+-            borderWidth: isSel && !isPeriod && !isPredict ? 1.5 : 0,
+-            borderColor: pal.accent,
++            borderWidth: isSel ? 2 : 0,
++            borderColor: pal.ink,
+             label: String(dayNum),
+             fontSize: isToday ? 15 : 13,
+             textColor,
+-            bold: isToday,
++            bold: isToday || isSel,
+             onClick: () => c.onSelect(key),
++            onDoubleClick: () => c.onToggleMark(key),
+         });
+     }
+     const rows = [];
+@@ -136,7 +138,7 @@
+             }),
+         ]),
+         UI.Text({
+-            text: "点一下某天选中；再点同一格就是标记 / 取消经期。",
++            text: "单击选中高亮；双击标记 / 取消经期。",
+             fontSize: 9.5,
+             color: pal.sub,
+             softWrap: true,
+--- a/dist/ui/parts.header.js
++++ b/dist/ui/parts.header.js
+@@ -37,7 +37,7 @@
+     }
+     return UI.Column({ fillMaxWidth: true, horizontalAlignment: "center", padding: { top: 16, bottom: 4 } }, [
+         UI.Row({ horizontalArrangement: "center", verticalAlignment: "center" }, [
+-            avatar(avatarHe, "哥哥", "avatar-he"),
++            avatar(avatarHe, "Ta", "avatar-he"),
+             UI.Box({ width: 24 }, []),
+             avatar(avatarMe, "宝宝", "avatar-me"),
+         ]),
+--- a/dist/ui/parts.push.js
++++ b/dist/ui/parts.push.js
+@@ -141,7 +141,7 @@
+         UI.Box({ height: 8 }, []),
+         // 2. 锁定窗口
+         wideBtn(pushTargetText, () => c.openPicker(), "pickChat"),
+-        hint("到点检查（每天中午 12 点前后，当天任意时间打开也会补查）。如果明天是预计日期，就唤醒上面的窗口，让它按人设自己说一句；同一轮周期只发一次。"),
++        hint("到点检查（每 15 分钟检查一次，打开/切回应用也会检查，当天任意时间都可能触发）。如果明天是预计日期（或今天是预计日期且还没发过），就唤醒上面的窗口，让它按人设说一句；同一轮周期只发一次。"),
+         UI.Box({ height: 8 }, []),
+         // 3. 附带历史
+         wideBtn(data.pushIncludeHistory ? "附带历史：开" : "附带历史：关", () => c.toggleHistory(), "toggleHistory"),
+--- a/dist/ui/parts.record.js
++++ b/dist/ui/parts.record.js
+@@ -100,7 +100,7 @@
+             }, [UI.Text({ text: "保存备注", fontSize: 13, color: "#FFFFFF" })]),
+         ]),
+         UI.Text({
+-            text: "日历上点两下同一格，也能标/取消经期。",
++            text: "双击日历格子，也能标记 / 取消经期。",
+             fontSize: 11,
+             color: pal.sub,
+             softWrap: true,
+--- a/dist/ui/parts.settings.js
++++ b/dist/ui/parts.settings.js
+@@ -23,9 +23,9 @@
+         }, [UI.Text({ text: text, fontSize: 13, color: filled ? "#FFFFFF" : pal.ink })]);
+     }
+     return UI.Column({ fillMaxWidth: true }, [
+-        rowLabel("头像左（哥哥）", "左边这张是我"),
++        rowLabel("头像左（Ta）", "左边这张是对方"),
+         wideBtn(data.avatarHe ? "换一张" : "选一张图", () => c.pickAvatar("left"), "pickLeft"),
+-        rowLabel("头像右（老婆）", "右边这张是你"),
++        rowLabel("头像右（宝宝）", "右边这张是你"),
+         wideBtn(data.avatarMe ? "换一张" : "选一张图", () => c.pickAvatar("right"), "pickRight"),
+         rowLabel("自定义文字", "头像下面那一句"),
+         UI.TextField({
+@@ -47,6 +47,8 @@
+         data.legacyImportAvailable ? wideBtn("保留当前记录，不导入", () => c.dismissLegacy(), "dismissLegacy") : UI.Box({}, []),
+         UI.Box({ height: 16 }, []),
+         wideBtn("恢复默认", () => c.reset(), "reset"),
++        UI.Box({ height: 8 }, []),
++        wideBtn("重新读取本地数据", () => c.retryInit(), "retryInit"),
+         UI.Text({
+             text: "数据保存在本机插件目录（" + store_1.DATA_FILE + "）。卸载插件或清理插件数据可能导致记录丢失，重要内容建议自行备份。",
+             fontSize: 11,
+--- a/dist/ui/store.js
++++ b/dist/ui/store.js
+@@ -637,19 +637,25 @@
+         out.push(cur);
+     return out;
+ }
+-/** 预测下次开始日期 + 平均周期 */
+-function predict(days) {
+-    const segs = segments(days);
+-    if (segs.length === 0)
++/** 预测下次开始日期 + 平均周期。
++ *  v2.3.10：只用今天及以前开始的段估算周期/经期长度，避免误标未来日期拉偏均值；
++ *  若末段首日 + 周期已经 <= 今天（例如很久没记新段），按周期向后顺延到
++ *  「今天之后最近的一次」，保证预测开始日不会落在过去。 */
++function predict(days, todayStr) {
++    const today = (todayStr && isDayKey(String(todayStr))) ? String(todayStr) : todayKey();
++    const allSegs = segments(days);
++    if (allSegs.length === 0)
+         return { next: "", nextEnd: "", cycle: 28 };
++    const segs = allSegs.filter((s) => s[0] <= today);
++    const baseSegs = segs.length ? segs : allSegs.slice(0, 1);
+     let cycle = 28;
+     let periodLen = 5;
+-    if (segs.length >= 2) {
++    if (baseSegs.length >= 2) {
+         let sum = 0;
+         let cnt = 0;
+-        for (let i = 1; i < segs.length; i++) {
+-            const a = dateFromKey(segs[i - 1][0]).getTime();
+-            const b = dateFromKey(segs[i][0]).getTime();
++        for (let i = 1; i < baseSegs.length; i++) {
++            const a = dateFromKey(baseSegs[i - 1][0]).getTime();
++            const b = dateFromKey(baseSegs[i][0]).getTime();
+             const diff = Math.round((b - a) / 86400000);
+             if (diff >= 15 && diff <= 70) {
+                 sum += diff;
+@@ -661,11 +667,18 @@
+     }
+     // 经期长度取最近几段的平均值，夹在 3~8 天
+     let lenSum = 0;
+-    const tail = segs.slice(-3);
++    const tail = baseSegs.slice(-3);
+     for (let i = 0; i < tail.length; i++)
+         lenSum += tail[i].length;
+     periodLen = Math.max(3, Math.min(8, Math.round(lenSum / tail.length)));
+-    const last = segs[segs.length - 1][0];
+-    const next = addDays(last, cycle);
++    const last = baseSegs[baseSegs.length - 1][0];
++    let next;
++    if (last >= today) {
++        next = last;
++    } else {
++        const elapsed = Math.floor((dateFromKey(today).getTime() - dateFromKey(last).getTime()) / 86400000);
++        const steps = Math.floor(elapsed / cycle) + 1;
++        next = addDays(last, steps * cycle);
++    }
+     return { next: next, nextEnd: addDays(next, periodLen - 1), cycle: cycle };
+ }
